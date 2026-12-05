@@ -54,7 +54,10 @@ def store(tmp_path, monkeypatch):
     import course_schedule
     import term_context
     # Lecture labels read the term week from gitignored term_context.json.
+    # The real file is not part of the test: a finished term on disk would
+    # drop these courses. Tests that need a term pass their own document.
     monkeypatch.setattr(course_schedule, "_current_week", lambda: 5)
+    monkeypatch.setattr(term_context, "load_context", lambda: {})
     monkeypatch.setattr(term_context, "get_workout_schedule", lambda: dict(term_context.DEFAULT_WORKOUT_SCHEDULE))
 
 
@@ -979,3 +982,214 @@ def test_topic_label_single_word_topics_do_not_hang():
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         future = pool.submit(day_plan._topic_label, ["topics: Graphs; Trees"])
         assert future.result(timeout=2) == "Graphs"
+
+
+# ── Finished courses and weeks without lectures ──────────────────────────────
+
+def _hour_plan(codes, lectures=0, **extra):
+    """Study targets for generic course codes, plus any extra plan keys."""
+    plan = {
+        "targets": {code: {"study": 6, "lectures": lectures} for code in codes},
+        "routine": {},
+        "daily_cap_hours": PLAN["daily_cap_hours"],
+    }
+    plan.update(extra)
+    return plan
+
+
+def _term(subjects, start="2026-09-01"):
+    """A term document with generic subjects. Dates are examples, not a real term."""
+    return {"term": {"name": "T1 2026", "start_date": start, "week": 1}, "subjects": subjects}
+
+
+def _use_term(monkeypatch, ctx):
+    import term_context
+    monkeypatch.setattr(term_context, "load_context", lambda: ctx)
+
+
+def test_finished_course_gets_no_blocks_and_active_course_still_does(monkeypatch):
+    monkeypatch.setattr(day_plan, "load_study_plan", lambda: _hour_plan(
+        ["COMP1000", "MATH1000", "HIST1000"]))
+    _use_term(monkeypatch, _term([
+        {"code": "COMP1000", "assessments": [
+            {"name": "Assignment 1", "due": "2026-09-20", "type": "assignment"},
+            {"name": "Final Exam", "due": "2026-10-12", "type": "exam"},
+        ]},
+        {"code": "MATH1000", "assessments": [
+            {"name": "Midterm", "due": "2026-09-15", "type": "test"},
+            {"name": "Final Exam", "due": "2026-11-20", "type": "exam"},
+        ]},
+    ]))
+    cal = FakeCalendar()
+    items = day_plan.build_plan(
+        now=at(5, 30), busy_fn=lambda: [], tasks_fn=plain, calendar=cal,
+        lectures_fn=lambda code, start, end: [])
+    study = [i for i in items if i["kind"] == "study"]
+    assert study
+    assert {i["course"] for i in study} == {"MATH1000"}
+    assert all(i["type"] == "study" for i in study)
+    written = " ".join(title + " " + desc for title, _s, _e, desc in cal.created)
+    assert "COMP1000" not in written
+    assert "HIST1000" not in written
+    assert "MATH1000" in written
+
+
+def test_no_course_blocks_when_every_course_is_finished(monkeypatch):
+    monkeypatch.setattr(day_plan, "load_study_plan", lambda: _hour_plan(["COMP1000", "MATH1000"]))
+    _use_term(monkeypatch, _term([
+        {"code": "COMP1000", "assessments": [
+            {"name": "Final Exam", "due": "2026-10-01", "type": "exam"}]},
+        {"code": "MATH1000", "assessments": [
+            {"name": "Portfolio", "due": "2026-10-10", "type": "assignment"}]},
+    ]))
+    cal = FakeCalendar()
+    items = day_plan.build_plan(
+        now=at(5, 30), busy_fn=lambda: [], tasks_fn=plain, calendar=cal,
+        lectures_fn=lambda code, start, end: [])
+    assert [i for i in items if i["kind"] == "study"] == []
+    assert cal.created == []
+    assert ledger.find_item(ledger.load_day(TUESDAY), "gym") is not None
+
+
+def test_course_is_finished_the_day_after_its_final():
+    import term_context
+    subject = {"code": "COMP1000", "assessments": [
+        {"name": "Final Exam", "due": "2026-10-13", "type": "exam"}]}
+    ctx = {"subjects": [subject]}
+    assert "COMP1000" not in term_context.finished_courses(TUESDAY, ctx)
+    next_day = TUESDAY + datetime.timedelta(days=1)
+    assert "COMP1000" in term_context.finished_courses(next_day, ctx)
+
+
+def test_undated_final_keeps_the_course_active():
+    import term_context
+    subject = {"code": "COMP1000", "assessments": [
+        {"name": "Assignment 1", "due": "2026-09-01", "type": "assignment"},
+        {"name": "Final Exam", "type": "exam"},
+    ]}
+    assert term_context.course_end_date(subject) is None
+    assert "COMP1000" not in term_context.finished_courses(TUESDAY, {"subjects": [subject]})
+
+
+def test_a_past_midterm_does_not_finish_a_course_with_a_later_final():
+    import term_context
+    subject = {"code": "MATH1000", "assessments": [
+        {"name": "Midterm Exam", "due": "2026-09-01", "type": "exam"},
+        {"name": "Final Exam", "due": "2026-11-20", "type": "exam"},
+    ]}
+    assert term_context.course_end_date(subject) == datetime.date(2026, 11, 20)
+    later = {"code": "COMP1000", "assessments": [
+        {"name": "Final Exam", "due": "2026-10-01", "type": "exam"},
+        {"name": "Project", "due": "2026-10-20", "type": "project"},
+    ]}
+    assert term_context.course_end_date(later) == datetime.date(2026, 10, 20)
+
+
+def test_no_lecture_blocks_past_the_last_teaching_week(monkeypatch):
+    """A stale timetable row in a non-teaching week is not planned as catch-up."""
+    monkeypatch.setattr(day_plan, "load_study_plan", lambda: _hour_plan(
+        ["COMP1000"], lectures=4, last_teaching_week=10))
+    # 2026-08-04 is 70 days before Tuesday 2026-10-13, so that Tuesday is week 11.
+    _use_term(monkeypatch, _term([
+        {"code": "COMP1000", "assessments": [
+            {"name": "Final Exam", "due": "2026-11-20", "type": "exam"}]},
+    ], start="2026-08-04"))
+    assert day_plan.term_week(TUESDAY) == 11
+
+    def stale_feed(code, start, end):
+        if start <= TUESDAY <= end:
+            return [(at(14, 0, TUESDAY), at(16, 0, TUESDAY))]
+        return []
+
+    items = day_plan.build_plan(
+        now=at(5, 30), busy_fn=lambda: [], tasks_fn=plain, calendar=FakeCalendar(),
+        lectures_fn=stale_feed)
+    assert _lecture_items(items) == []
+    study = [i for i in items if i["type"] == "study"]
+    assert study and {i["course"] for i in study} == {"COMP1000"}
+    assert all("W11" not in i["task"] for i in items)
+
+
+def test_active_course_still_gets_a_lecture_block_during_teaching(monkeypatch):
+    monkeypatch.setattr(day_plan, "load_study_plan", lambda: _hour_plan(
+        ["MATH1000"], lectures=4, last_teaching_week=10))
+    # Tuesday 2026-10-13 is week 5 when the term starts 2026-09-15.
+    _use_term(monkeypatch, _term([
+        {"code": "MATH1000", "assessments": [
+            {"name": "Final Exam", "due": "2026-11-20", "type": "exam"}]},
+    ], start="2026-09-15"))
+    assert day_plan.term_week(TUESDAY) == 5
+
+    def lectures(code, start, end):
+        if start <= MONDAY <= end:
+            return [(at(14, 0, MONDAY), at(16, 0, MONDAY))]
+        return []
+
+    items = day_plan.build_plan(
+        now=at(5, 30), busy_fn=lambda: [], tasks_fn=plain, calendar=FakeCalendar(),
+        lectures_fn=lectures)
+    planned = _lecture_items(items, "MATH1000")
+    assert planned
+    assert planned[0]["task"].startswith("Watch W")
+    assert "MATH1000" in {i["course"] for i in items if i["kind"] == "study"}
+
+
+def test_lecture_backlog_skips_a_week_with_no_lectures(monkeypatch):
+    monkeypatch.setattr(day_plan, "load_study_plan", lambda: {
+        "last_teaching_week": 10, "targets": {"COMP1000": {"lectures": 4}},
+    })
+    day = datetime.date(2026, 10, 20)  # week 12 when the term starts 2026-08-04
+    _use_term(monkeypatch, _term([], start="2026-08-04"))
+    prev = day - datetime.timedelta(days=7)
+    assert day_plan.term_week(day) == 12
+    assert day_plan.term_week(prev) == 11
+    ledger.update_day(prev, lambda d: d.update(planned="2026-10-13T05:30:00+11:00"))
+    assert day_plan.lecture_backlog(day, {"COMP1000": {"lectures": 4}}) == {}
+
+
+def test_schedule_skips_flexibility_week_and_weeks_after_the_last_one():
+    courses = [{
+        "code": "COMP1000",
+        "schedule": (
+            [{"week": n, "topics": ["Graphs"], "activities": []}
+             for n in (1, 2, 3, 4, 5, 7, 8, 9, 10)]
+            + [{"week": 6, "topics": ["Flexibility week"], "activities": ["No classes"]}]
+        ),
+    }]
+    assert day_plan.week_has_lectures("COMP1000", 5, {}, courses) is True
+    assert day_plan.week_has_lectures("COMP1000", 6, {}, courses) is False
+    assert day_plan.week_has_lectures("COMP1000", 10, {}, courses) is True
+    assert day_plan.week_has_lectures("COMP1000", 11, {}, courses) is False
+    assert day_plan.week_has_lectures("COMP1000", 12, {}, courses) is False
+
+
+def test_a_short_schedule_does_not_end_teaching():
+    courses = [{"code": "COMP1000", "schedule": [
+        {"week": 1, "topics": ["Intro"], "activities": []},
+        {"week": 2, "topics": ["More"], "activities": []},
+    ]}]
+    assert day_plan.week_has_lectures("COMP1000", 11, {}, courses) is True
+
+
+def test_no_lecture_weeks_config_blocks_that_week():
+    assert day_plan.week_has_lectures("COMP1000", 6, {"no_lecture_weeks": [6]}, []) is False
+    assert day_plan.week_has_lectures("COMP1000", 5, {"no_lecture_weeks": [6]}, []) is True
+    assert day_plan.week_has_lectures("COMP1000", None, {"last_teaching_week": 10}) is True
+
+
+def test_study_plan_keeps_lecture_week_settings(monkeypatch):
+    import term_context
+    monkeypatch.setattr(term_context, "load_context", lambda: {"study_plan": {
+        "no_lecture_weeks": [6, 11],
+        "last_teaching_week": 10,
+    }})
+    plan = term_context.get_study_plan()
+    assert plan["no_lecture_weeks"] == [6, 11]
+    assert plan["last_teaching_week"] == 10
+
+
+def test_study_plan_defaults_lecture_weeks_to_unset():
+    import term_context
+    plan = term_context.get_study_plan()
+    assert plan["no_lecture_weeks"] == []
+    assert plan["last_teaching_week"] is None

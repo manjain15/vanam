@@ -264,6 +264,9 @@ def update_workout_schedule(schedule: dict):
 #   daily_cap_hours: {"Monday": 1.5, ...}
 #   ignore_busy: ["Lecture"]   title words that don't block study time
 #   weekly_checks: [{"id", "label", "day", "ask", "followup", "requires_class"}]
+#   no_lecture_weeks: [6, 11]   term weeks with no lectures (flexibility, study week)
+#   last_teaching_week: 10      weeks after this have no lectures; overrides the
+#                               end inferred from a course schedule
 #   study_styles: how a study block is worded (lecture blocks ignore this)
 #       default:  "notes" (review/read that week's notes) or "practice"
 #       courses:  exact code overrides, e.g. {"COMP3121": "notes"}
@@ -283,6 +286,8 @@ DEFAULT_STUDY_PLAN = {
     "routine": {},
     "ignore_busy": [],
     "weekly_checks": [],
+    "no_lecture_weeks": [],
+    "last_teaching_week": None,
     "study_styles": DEFAULT_STUDY_STYLES,
     "daily_cap_hours": {
         "Monday": 4, "Tuesday": 4, "Wednesday": 4, "Thursday": 4,
@@ -588,16 +593,151 @@ def add_subject(code: str, name: str, assessments: list = None):
 
 # ── Week calculator ───────────────────────────────────────────────────────────
 
+def term_week_on(date, ctx=None):
+    """Term week containing ``date``, counted from ``term.start_date``.
+
+    Week 1 is the week of the start date. A date before the start is week 0.
+    Returns None when the start date is missing or not an ISO date. Does not
+    fall back to a stored week number; ``current_term_week`` does that.
+    """
+    try:
+        if ctx is None:
+            ctx = load_context()
+        start = datetime.date.fromisoformat(ctx["term"]["start_date"])
+    except Exception:
+        return None
+    if date < start:
+        return 0
+    return ((date - start).days // 7) + 1
+
+
 def current_term_week(ctx: dict) -> int:
     """Calculates current week of term from start_date."""
-    try:
-        start = datetime.date.fromisoformat(ctx["term"]["start_date"])
-        today = datetime.date.today()
-        if today < start:
-            return 0
-        return ((today - start).days // 7) + 1
-    except Exception:
+    week = term_week_on(datetime.date.today(), ctx)
+    if week is None:
         return ctx.get("term", {}).get("week", 1)
+    return week
+
+
+# ── When a course is finished ─────────────────────────────────────────────────
+# The day plan stops writing study and lecture blocks the day after a course
+# ends. A final exam sets that date. With no final on file, the last dated
+# assessment does. A final that has no due date yet does not end the course:
+# earlier coursework passing is not the exam.
+
+_FINAL_NAME = re.compile(r"\bfinal\b", re.I)
+_NOT_FINAL_NAME = re.compile(
+    r"\b(?:mid-?\s*terms?|mid-?\s*semesters?|quizzes|quiz|class\s+tests?|in-?\s*class)\b",
+    re.I,
+)
+_NOT_FINAL_TYPES = {
+    "quiz", "midterm", "mid_term", "midsemester", "mid_semester",
+    "test", "class_test", "in_class", "in_class_test", "classtest",
+}
+
+
+def is_final_exam(assessment) -> bool:
+    """True when this assessment is the course's final exam.
+
+    A name containing "final" counts, as does type ``final`` or ``exam``,
+    unless the name is a midterm, quiz, or class test. An in-class test
+    typed as ``test`` is not a final.
+    """
+    if not isinstance(assessment, dict):
+        return False
+    kind = _norm_type(assessment.get("type"))
+    name = str(assessment.get("name") or "")
+    if kind in {"final", "final_exam"}:
+        return True
+    if _FINAL_NAME.search(name) and not _NOT_FINAL_NAME.search(name):
+        return True
+    if _NOT_FINAL_NAME.search(name) or kind in _NOT_FINAL_TYPES:
+        return False
+    return kind in {"exam", "examination"}
+
+
+def _assessment_due(assessment):
+    """The assessment's due date, or None when it has no ISO date."""
+    if not isinstance(assessment, dict):
+        return None
+    raw = str(assessment.get("due") or "").strip()
+    if len(raw) < 10:
+        return None
+    try:
+        return datetime.date.fromisoformat(raw[:10])
+    except Exception:
+        return None
+
+
+def course_end_date(subject):
+    """The day the course ends, or None when that day is not known yet.
+
+    The end is the later of the final exam and any other dated assessment.
+    A final with no due date leaves the end unknown, so study continues
+    until the exam date is added. With no final at all, the end is the
+    latest dated assessment. No dated assessments means unknown.
+    """
+    if not isinstance(subject, dict):
+        return None
+    assessments = [a for a in (subject.get("assessments") or []) if isinstance(a, dict)]
+    finals = [a for a in assessments if is_final_exam(a)]
+    if finals:
+        final_dates = []
+        for record in finals:
+            due = _assessment_due(record)
+            if due is None:
+                return None
+            final_dates.append(due)
+        other_dates = [_assessment_due(a) for a in assessments if a not in finals]
+        other_dates = [d for d in other_dates if d is not None]
+        return max(final_dates + other_dates)
+    dates = [d for d in (_assessment_due(a) for a in assessments) if d is not None]
+    return max(dates) if dates else None
+
+
+def term_subject_codes(ctx=None):
+    """Uppercased course codes enrolled in the current term.
+
+    Empty when the term has no subjects. Archived terms are not included.
+    """
+    if ctx is None:
+        try:
+            ctx = load_context()
+        except Exception:
+            return set()
+    codes = set()
+    for subject in ctx.get("subjects") or []:
+        if not isinstance(subject, dict):
+            continue
+        code = str(subject.get("code") or "").strip().upper()
+        if code:
+            codes.add(code)
+    return codes
+
+
+def finished_courses(date, ctx=None):
+    """Course codes whose final exam, or last assessment, is before ``date``.
+
+    The course is finished starting the day after that date. A course with
+    no known end date stays active. Returns an empty set when the term
+    cannot be read.
+    """
+    if ctx is None:
+        try:
+            ctx = load_context()
+        except Exception:
+            return set()
+    finished = set()
+    for subject in ctx.get("subjects") or []:
+        if not isinstance(subject, dict):
+            continue
+        code = str(subject.get("code") or "").strip().upper()
+        if not code:
+            continue
+        end = course_end_date(subject)
+        if end is not None and end < date:
+            finished.add(code)
+    return finished
 
 
 # ── Assessment spec ───────────────────────────────────────────────────────────
