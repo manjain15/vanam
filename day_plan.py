@@ -25,6 +25,21 @@ SIZING:
   capped at today's cap; lectures keep priority when it binds.
   done counts in full, partial as half.
 
+FINISHED COURSES: a course is dropped the day after its final exam. With no
+final on the subject, the day after its last dated assessment. A final with
+no due date keeps the course (the exam date is not known yet). When every
+subject in the current term is finished, no course blocks are written.
+Courses are planned only for codes enrolled in the current term, once that
+list exists. Hours still come from study_plan.targets.
+
+LECTURE WEEKS: lecture blocks, including catch-up of last week's unwatched
+hours, are only for weeks that have lectures. study_plan.no_lecture_weeks
+lists term weeks with none. study_plan.last_teaching_week ends teaching;
+weeks after it have none. When those are unset, the course schedule is
+used: a week that says flexibility or no classes, and any week after the
+last week on a schedule that reaches week 8 or later. A catch-up is named
+for the week the lectures were in, not the current term week.
+
 AREA BLOCK: one 45-min block for the most neglected unpaused area (areas.py),
 after the study blocks and outside the study cap, with its next action as the task.
 
@@ -236,10 +251,179 @@ def minutes_done(start, end):
     return done
 
 
-def lecture_backlog(date, targets):
+# A schedule that only lists the first few weeks is not evidence that teaching
+# has ended. Outlines that run to a normal term (week 8 or later) are.
+_TEACHING_WEEKS_TO_INFER_END = 8
+_NO_CLASS = re.compile(
+    r"flexibility\s+week|no\s+classes|no\s+lectures|no\s+tutorials",
+    re.I,
+)
+
+
+def term_week(date):
+    """Term week number for date, or None when the term start is unknown."""
+    try:
+        import term_context
+        return term_context.term_week_on(date)
+    except Exception:
+        return None
+
+
+def _week_numbers(value):
+    """Positive week numbers from a config list. Junk is ignored."""
+    if isinstance(value, bool) or not isinstance(value, (list, tuple)):
+        return set()
+    weeks = set()
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int) and item > 0:
+            weeks.add(item)
+        elif isinstance(item, str) and item.strip().isdigit() and int(item.strip()) > 0:
+            weeks.add(int(item.strip()))
+    return weeks
+
+
+def _last_teaching_week(value):
+    """A positive week number from config, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number > 0 else None
+    return None
+
+
+def _entry_week(entry):
+    """The week number on a schedule row, or None."""
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get("week")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit() and int(value.strip()) > 0:
+        return int(value.strip())
+    return None
+
+
+def _lists_a_lecture(entry):
+    """True when the week names a class that is not a no-class note."""
+    for topic in entry.get("topics") or []:
+        text = str(topic).strip()
+        if text and not _NO_CLASS.search(text):
+            return True
+    for activity in entry.get("activities") or []:
+        text = str(activity)
+        if (_NO_CLASS.search(text) or "cancelled" in text.lower()):
+            continue
+        if re.search(r"\blecture\b", text, re.I):
+            return True
+    return False
+
+
+def _schedule_lecture_bounds(code, courses=None):
+    """(last_teaching_week or None, weeks explicitly marked no-class) for code.
+
+    ``last_teaching_week`` is the highest week the course schedule lists,
+    once that schedule reaches week 8. A shorter schedule does not end
+    teaching. A week is no-class only when its text says so and it does
+    not also list a real lecture.
+    """
+    key = str(code or "").strip().upper()
+    if courses is None:
+        try:
+            import course_schedule
+            courses = course_schedule.load_courses()
+        except Exception:
+            courses = []
+    match = None
+    for course in courses or []:
+        if isinstance(course, dict) and str(course.get("code") or "").strip().upper() == key:
+            match = course
+            break
+    if not match:
+        return None, set()
+    weeks, blocked = [], set()
+    for entry in match.get("schedule") or []:
+        week = _entry_week(entry)
+        if week is None:
+            continue
+        weeks.append(week)
+        text = " ".join(str(t) for t in (entry.get("topics") or []))
+        text = (text + " " + " ".join(str(a) for a in (entry.get("activities") or []))).strip()
+        if text and _NO_CLASS.search(text) and not _lists_a_lecture(entry):
+            blocked.add(week)
+    if not weeks:
+        return None, blocked
+    last = max(weeks)
+    if last < _TEACHING_WEEKS_TO_INFER_END:
+        last = None
+    return last, blocked
+
+
+def week_has_lectures(code, week, plan=None, courses=None):
+    """False when this term week is known to have no lectures for code.
+
+    An unknown week (None, or a term with no start date) is treated as
+    having lectures, so a missing term start never wipes the timetable.
+    """
+    if isinstance(week, bool) or not isinstance(week, int) or week <= 0:
+        return True
+    plan = plan or {}
+    blocked = _week_numbers(plan.get("no_lecture_weeks"))
+    last = _last_teaching_week(plan.get("last_teaching_week"))
+    inferred, schedule_blocked = _schedule_lecture_bounds(code, courses)
+    blocked |= schedule_blocked
+    if last is None:
+        last = inferred
+    if week in blocked:
+        return False
+    if last is not None and week > last:
+        return False
+    return True
+
+
+def active_targets(date, plan):
+    """Hour targets for courses that are still running on date.
+
+    A course drops out the day after its final exam, or after its last
+    dated assessment when it has no final. Once the term lists subjects,
+    only those codes are planned, so a finished term stays empty until
+    the next term's subjects and targets are both in the file. With no
+    subject list, the targets are used as they stand.
+    """
+    raw = {}
+    for code, target in (plan.get("targets") or {}).items():
+        if isinstance(target, dict) and (target.get("study", 0) or target.get("lectures", 0)):
+            raw[code] = target
+    try:
+        import term_context
+        ctx = term_context.load_context()
+        finished = term_context.finished_courses(date, ctx)
+        subjects = term_context.term_subject_codes(ctx)
+    except Exception:
+        return raw
+    if not subjects:
+        # No term roll to judge. Keep the configured targets.
+        return raw
+    if subjects <= finished:
+        return {}
+    return {code: target for code, target in raw.items()
+            if str(code).strip().upper() in subjects
+            and str(code).strip().upper() not in finished}
+
+
+def lecture_backlog(date, targets, plan=None):
     """
     Last week's unwatched lecture minutes per course, scaled to the days that
     week that were actually planned (so the week before go-live owes nothing).
+
+    A week known to have no lectures owes nothing. The hour target is not
+    turned into catch-up for a flexibility week or a week past teaching.
     """
     start = week_start(date) - datetime.timedelta(days=7)
     end = week_start(date)
@@ -247,23 +431,36 @@ def lecture_backlog(date, targets):
                   if (ledger.load_day(start + datetime.timedelta(days=i)) or {}).get("planned"))
     if not planned:
         return {}
+    plan = load_study_plan() if plan is None else plan
+    prev_week = term_week(end - datetime.timedelta(days=1))
     done = minutes_done(start, end)
     backlog = {}
     for course, t in targets.items():
+        if not week_has_lectures(course, prev_week, plan):
+            continue
         owed = t.get("lectures", 0) * 60 * planned / 7 - done.get((course, "lecture"), 0)
         if owed > 0:
             backlog[course] = int(owed)
     return backlog
 
 
-def remaining_minutes(date, targets):
-    """{(course, type): minutes still to do this week}, including lecture backlog."""
+def remaining_minutes(date, targets, plan=None):
+    """{(course, type): minutes still to do this week}, including lecture backlog.
+
+    A week with no lectures does not add this week's lecture-hour target.
+    Catch-up of an earlier week that did have lectures is unchanged.
+    """
+    plan = load_study_plan() if plan is None else plan
+    this_week = term_week(date)
     done = minutes_done(week_start(date), date)
-    backlog = lecture_backlog(date, targets)
+    backlog = lecture_backlog(date, targets, plan=plan)
     out = {}
     for course, t in targets.items():
         for kind, key in (("study", "study"), ("lecture", "lectures")):
-            target = t.get(key, 0) * 60 + (backlog.get(course, 0) if kind == "lecture" else 0)
+            hours = t.get(key, 0)
+            if kind == "lecture" and not week_has_lectures(course, this_week, plan):
+                hours = 0
+            target = hours * 60 + (backlog.get(course, 0) if kind == "lecture" else 0)
             left = target - done.get((course, kind), 0)
             if left > 0:
                 out[(course, kind)] = left
@@ -481,15 +678,21 @@ def timetable_lectures(code, start, end):
     return sorted(out)
 
 
-def lecture_supply(date, targets, lectures_fn=None):
+def lecture_supply(date, targets, lectures_fn=None, plan=None):
     """
     {course: [(available_from or None, minutes, label)]} of unwatched lecture
     time up to the end of date. None when the timetable can't be read.
+
+    Lectures in a week known to have none are left out, including a stale
+    timetable row. Catch-up of last week is labelled with that week, and
+    only when that week had lectures.
     """
     lectures_fn = lectures_fn or timetable_lectures
+    plan = load_study_plan() if plan is None else plan
     start = week_start(date)
     done = minutes_done(start, date)
-    backlog = lecture_backlog(date, targets)
+    backlog = lecture_backlog(date, targets, plan=plan)
+    prev_week = term_week(start - datetime.timedelta(days=1))
     try:
         import course_schedule
         week = course_schedule._current_week()
@@ -506,9 +709,22 @@ def lecture_supply(date, targets, lectures_fn=None):
             return None
         units = []
         if backlog.get(code):
-            units.append([None, backlog[code], "last week's lectures"])
-        for n, (l_start, l_end) in enumerate(lectures, 1):
-            label = f"W{week} lecture {n} ({l_start:%a %H:%M})" if week else f"lecture {n} ({l_start:%a %H:%M})"
+            if isinstance(prev_week, int) and prev_week > 0:
+                catch_up = f"W{prev_week} lectures"
+            else:
+                catch_up = "last week's lectures"
+            units.append([None, backlog[code], catch_up])
+        n = 0
+        for l_start, l_end in lectures:
+            lecture_week = term_week(l_start.date() if isinstance(l_start, datetime.datetime) else l_start)
+            if not week_has_lectures(code, lecture_week, plan):
+                continue
+            n += 1
+            label_week = lecture_week or week
+            if label_week:
+                label = f"W{label_week} lecture {n} ({l_start:%a %H:%M})"
+            else:
+                label = f"lecture {n} ({l_start:%a %H:%M})"
             units.append([l_end, int((l_end - l_start).total_seconds() // 60), label])
         watched = done.get((code, "lecture"), 0)
         for unit in units:
@@ -814,6 +1030,8 @@ def _task_prompt(placed, context, carry, labels, styles):
         "- If urgent is true, the first name in urgent_assessments comes before a generic problem set or note review.",
         '- Lecture blocks are for watching the recorded lecture named in "covers" (it has already',
         '  happened). "W5 lecture 2 + notes" is fine on a lecture block. Never a lecture that hasn\'t happened yet.',
+        "  Use the week number from covers. Do not substitute the current term week, and do not",
+        "  invent a catch-up for a week that had no lectures.",
         "- A study block is never lecture-watching.",
     ]
     if practice:
@@ -940,8 +1158,7 @@ def build_plan(now=None, dry_run=False, busy_fn=None, tasks_fn=None, calendar=No
     now = now or ledger.now_local()
     date = now.date()
     plan = load_study_plan()
-    targets = {c: t for c, t in plan.get("targets", {}).items()
-               if t.get("study", 0) or t.get("lectures", 0)}
+    targets = active_targets(date, plan)
     calendar = calendar or _GoogleCalendar()
     busy_fn = busy_fn or calendar_busy
     tasks_fn = tasks_fn or write_tasks
@@ -979,7 +1196,7 @@ def build_plan(now=None, dry_run=False, busy_fn=None, tasks_fn=None, calendar=No
             key = (item["course"], item["type"])
             if key in remaining:
                 remaining[key] = max(0, remaining[key] - _credit(item))
-    supply = lecture_supply(date, targets, lectures_fn=lectures_fn)
+    supply = lecture_supply(date, targets, lectures_fn=lectures_fn, plan=plan)
     if supply is not None:
         for item in kept:
             if item.get("kind") == "study" and item["type"] == "lecture" and item["course"] in supply:
@@ -1007,6 +1224,16 @@ def build_plan(now=None, dry_run=False, busy_fn=None, tasks_fn=None, calendar=No
             if kind == "lecture":
                 labels[i] = lecture_label(supply.get(course, []), planned.get(course, 0))
                 planned[course] = planned.get(course, 0) + int((end - start).total_seconds() // 60)
+    else:
+        # Timetable unreadable. This week's lecture hours were already dropped
+        # when the week has no lectures, so a lecture block here is catch-up
+        # of the previous week. Name that week, not the current one.
+        prev_week = term_week(week_start(date) - datetime.timedelta(days=1))
+        this_week = term_week(date)
+        for i, (course, kind, _start, _end) in enumerate(placed):
+            if kind == "lecture" and not week_has_lectures(course, this_week, plan):
+                labels[i] = f"W{prev_week} lectures" if isinstance(prev_week, int) and prev_week > 0 \
+                    else "last week's lectures"
     tasks = tasks_fn(placed, course_context(date, targets), leftovers(date), labels) if placed else []
 
     has_area = any(i.get("kind") == "area" for i in kept)
@@ -1138,13 +1365,24 @@ def has_class(date, code):
 
 
 def weekly_check_items(plan, date, class_fn=None):
-    """Ledger items for the weekly checks that fall on date."""
+    """Ledger items for the weekly checks that fall on date.
+
+    A check tied to a course is skipped once that course is finished.
+    """
     class_fn = class_fn or has_class
+    try:
+        import term_context
+        finished = term_context.finished_courses(date)
+    except Exception:
+        finished = set()
     items = []
     for cfg in plan.get("weekly_checks", []):
         if cfg.get("day") != WEEKDAYS[date.weekday()]:
             continue
-        if cfg.get("requires_class") and not class_fn(date, cfg["requires_class"]):
+        requires = str(cfg.get("requires_class") or "").strip().upper()
+        if requires and requires in finished:
+            continue
+        if requires and not class_fn(date, cfg["requires_class"]):
             continue
         items.append({
             "id": cfg["id"], "kind": "check", "label": cfg["label"],
