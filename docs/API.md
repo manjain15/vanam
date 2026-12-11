@@ -575,6 +575,23 @@ Carried `debt.gym_minutes` is added to `minutes` only. A miss schedules a
 make-up of `base_minutes` + 10. A day file that already exists keeps the
 target it was planned with.
 
+### Speaker
+
+`GET /speaker[?since=<say id>]` is polled by `speaker_bridge.py` on the home
+Mac (token actor `speaker`). It returns what the bedroom Google Home Mini
+should play, from `speaker.py`:
+
+```json
+{"now": "2026-10-12T06:45:00+11:00",
+ "alarm": {"id": "2026-10-12T06:45:00+11:00", "line": "Pull today. Leave by 7:05. Reply up on Telegram.",
+           "until": "2026-10-12T07:05:00+11:00"},
+ "say": [{"id": "20261012T070500-1a2b3c", "ts": "2026-10-12T07:05:00+11:00",
+          "text": "Leave now. Time to go to the gym."}]}
+```
+
+`alarm` is null unless the gym sequence is waiting for `up`. `say` holds
+lines newer than `since` and under 10 minutes old. See `docs/SPEAKER.md`.
+
 ### Evening check-in
 
 `GET /checkin/today` returns `facts` (gym, steps, study blocks, weekly checks,

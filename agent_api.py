@@ -19,7 +19,7 @@ Every route, including /health, requires:
 
 JARVIS_API_TOKEN is the legacy owner token (full access, audit actor
 "owner"). JARVIS_API_TOKENS is optional per-bot access, formatted
-"career:<token>,study:<token>,money:<token>,coach:<token>,phone:<token>".
+"career:<token>,study:<token>,money:<token>,coach:<token>,phone:<token>,speaker:<token>".
 The audit actor comes from the token that matched. An "actor" field in the body is ignored.
 Each bot's routes are BOT_ROUTE_ALLOWLIST. A route outside that list is 403.
 
@@ -43,6 +43,8 @@ COST:
   A weekly Money check should call GET /finance, not poll it.
   POST /events (phone Shortcuts) and GET /today read and write the daily
   ledger (ledger.py, data/ledger/). No Anthropic.
+  GET /speaker (home speaker bridge, polled every ~10s) reads the ledger
+  and data/speaker_queue.json. No Anthropic.
   GET /checkin/today and GET/PATCH /areas don't call Anthropic (GET /areas
   may call GitHub, at most hourly). POST /checkin is one small Claude call.
 
@@ -99,6 +101,8 @@ BOT_ROUTE_ALLOWLIST = {
     "coach": ("/health", "/flags", "/context", "/today", "/checkin", "/areas", "/schedule"),
     # iOS Shortcuts: wake, gym arrival, steps, sleep. Write-only.
     "phone": ("/health", "/events"),
+    # speaker_bridge.py on the home Mac: wake alarm + spoken lines. Read-only.
+    "speaker": ("/health", "/speaker"),
 }
 OWNER_ACTOR = "owner"
 MIN_TOKEN_LENGTH = 32
@@ -685,6 +689,12 @@ def get_today_payload():
     """Today's commitments and debt from the ledger."""
     from ledger import today_payload
     return today_payload()
+
+
+def get_speaker_payload(since=None):
+    """What the bedroom Google Home Mini should play now (speaker.py)."""
+    import speaker
+    return speaker.payload(since=since)
 
 
 def get_checkin_payload():
@@ -1762,6 +1772,18 @@ def create_app(token=None, bot_tokens=None):
         except Exception as e:
             print(f"⚠️  /today failed: {e}")
             return jsonify({"error": "today failed"}), 500
+
+    @app.get("/speaker")
+    def speaker_feed():
+        """Wake alarm state and queued spoken lines for the home speaker bridge."""
+        since = request.args.get("since") or None
+        if since is not None and not _IDEMPOTENCY_RE.match(since):
+            return jsonify({"error": "bad since"}), 400
+        try:
+            return jsonify(get_speaker_payload(since))
+        except Exception as e:
+            print(f"⚠️  /speaker failed: {e}")
+            return jsonify({"error": "speaker failed"}), 500
 
     @app.get("/checkin/today")
     def checkin_today():

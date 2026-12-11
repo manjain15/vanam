@@ -165,6 +165,13 @@ Never write outside `/Users/manavjain/jarvis/`.
   schedule changes live in `data/schedule_overrides.json` (`POST /schedule`, or
   extracted at check-in); a change for today re-plans the rest of the day.
 
+- **Bedroom speaker** (`speaker.py`, `speaker_bridge.py`, `docs/SPEAKER.md`):
+  `GET /speaker` (token actor `speaker`) reports a wake alarm while the gym
+  sequence waits for `up`, plus "Leave now"-type lines the daemon mirrors via
+  `speaker.mirror`. `speaker_bridge.py` runs on the home Mac (launchd,
+  `deploy/launchd/`), polls it and casts to the Google Home Mini.
+  Test the Mini with `python speaker_bridge.py --test`.
+
 ## Git
 
 - Never include Co-Authored-By lines (or any AI attribution) in commit messages

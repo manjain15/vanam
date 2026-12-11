@@ -82,6 +82,13 @@ except Exception as _e:
     ENFORCER_AVAILABLE = False
 
 try:
+    import speaker
+    SPEAKER_AVAILABLE = True
+except Exception as _e:
+    print(f"⚠️  speaker unavailable: {_e}")
+    SPEAKER_AVAILABLE = False
+
+try:
     import pace
     PACE_AVAILABLE = True
 except Exception as _e:
@@ -1192,6 +1199,8 @@ def run_enforcer_tick():
     for text in messages:
         send_message(text)
         print(f"🏋️  → {text[:80]}")
+    if SPEAKER_AVAILABLE and messages:
+        _enforcer_call(speaker.mirror, messages)  # "Leave now." etc. on the bedroom Mini
     for text in checks:
         message_id = send_message(text)
         print(f"🏋️  → {text[:80]}")

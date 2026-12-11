@@ -7,6 +7,7 @@ anyio==4.13.0
 async-timeout==5.0.1
 attrs==26.1.0
 blinker==1.9.0
+casttube==0.2.1
 certifi==2026.4.22
 cffi==2.0.0
 charset-normalizer==3.4.7
@@ -35,6 +36,7 @@ httpx==0.28.1
 humanfriendly==10.0
 icalendar==6.1.0
 idna==3.14
+ifaddr==0.2.0
 itsdangerous==2.2.0
 Jinja2==3.1.6
 jiter==0.14.0
@@ -57,6 +59,7 @@ proto-plus==1.28.0
 protobuf==7.34.1
 pyasn1==0.6.3
 pyasn1_modules==0.4.2
+PyChromecast==14.1.1
 pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
@@ -90,3 +93,4 @@ urllib3==2.7.0
 waitress==3.0.2
 Werkzeug==3.1.8
 yarl==1.23.0
+zeroconf==0.154.1
