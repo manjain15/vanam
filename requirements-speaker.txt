@@ -1,0 +1,9 @@
+# Only what speaker_bridge.py needs (Raspberry Pi / any always-on home box).
+casttube==0.2.1
+edge-tts==7.2.8
+ifaddr==0.2.0
+protobuf==7.34.1
+PyChromecast==14.1.1
+python-dotenv==1.2.2
+requests==2.34.0
+zeroconf==0.154.1

@@ -1,0 +1,21 @@
+# Home speaker bridge on a Raspberry Pi (docs/SPEAKER.md). Not a VPS unit:
+# deploy/vps-deploy.sh only installs deploy/systemd/.
+# Install on the Pi:
+#   sudo cp deploy/pi/jarvis-speaker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now jarvis-speaker
+# Edit User and the paths below if your Pi user isn't "pi".
+[Unit]
+Description=Jarvis home speaker bridge — casts the wake alarm to the Google Home Mini
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/jarvis
+ExecStart=/home/pi/jarvis/venv/bin/python /home/pi/jarvis/speaker_bridge.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

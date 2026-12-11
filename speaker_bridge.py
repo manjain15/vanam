@@ -1,7 +1,7 @@
 """
 Jarvis — Home speaker bridge (Google Home Mini)
 ===============================================
-Runs on the Mac at home, on the same Wi-Fi as the Mini. Polls GET /speaker on
+Runs at home on the same Wi-Fi as the Mini: a Raspberry Pi (always on), or the Mac. Polls GET /speaker on
 the agent API (speaker.py decides what should play) and casts it to the Mini.
 
 WAKE ALARM

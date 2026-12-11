@@ -9,11 +9,11 @@ round until you reply `up` on Telegram.
 ```
 VPS: enforcer (gym sequence) ──> speaker.py ──> GET /speaker (agent API)
                                                      │  polled every 10 s
-Mac at home: speaker_bridge.py ──── Cast over Wi-Fi ──> Google Home Mini
+Home (Pi or Mac): speaker_bridge.py ── Cast over Wi-Fi ──> Google Home Mini
 ```
 
 The VPS can't reach the Mini on the home network, and the Mini can't run our
-code, so a small bridge on the Mac polls the agent API and casts audio to the
+code, so a small bridge at home polls the agent API and casts audio to the
 Mini. The ledger stays the record: the bridge only plays what `/speaker` says.
 
 **Alarm.** On while the gym sequence is at stage `up`, until leave-by.
@@ -40,7 +40,15 @@ On the VPS:
    e.g. `...,phone:<token>,speaker:<token>`, and restart `jarvis-agent-api`.
    The token can only call `/health` and `/speaker`.
 
-On the Mac:
+At home, on an always-on Raspberry Pi (recommended; a Pi Zero 2 W is enough):
+1. Raspberry Pi OS Lite, on the home Wi-Fi. Clone the repo to `~/jarvis`.
+2. `python3 -m venv venv && venv/bin/pip install -r requirements-speaker.txt`
+   (the bridge needs nothing else from the repo).
+3. Put the three `JARVIS_SPEAKER_*` lines below in `~/jarvis/.env`.
+4. `venv/bin/python speaker_bridge.py --test`, then install
+   `deploy/pi/jarvis-speaker.service` (steps at the top of the file).
+
+Or on the Mac (only works while it's awake):
 1. `pip install -r requirements.txt` (adds PyChromecast).
 2. In the Mac's `.env`:
    ```
@@ -58,9 +66,8 @@ On the Mac:
 
 ## Limits
 
-- The Mac must be on, plugged in and on the home Wi-Fi at alarm time. A
-  MacBook with its lid closed still sleeps unless it has an external display.
-  A Raspberry Pi running the same script is the always-on option.
+- The bridge machine must be on and on the home Wi-Fi at alarm time. On a
+  Mac that means awake: a MacBook with its lid closed still sleeps. Use the Pi.
 - If the Mini is unreachable, the bridge retries on every poll.
   Telegram still runs the sequence as before.
 - If the API is unreachable mid-alarm, the bridge keeps ringing until
